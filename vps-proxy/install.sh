@@ -341,6 +341,8 @@ HY2_GROUP=""
 if [[ $ENABLE_HY2 == 1 ]]; then
   PIN=$(openssl x509 -noout -fingerprint -sha256 -in "$CONF_DIR/hy2.crt" | cut -d= -f2)
   PIN_HEX=$(tr -d ':' <<<"$PIN" | tr 'A-F' 'a-f')
+  # 只写 fingerprint、不写 skip-cert-verify：mihomo 见到 fingerprint 会跳过 CA 校验、改为强制比对证书指纹，
+  # 指纹不对就握手失败（自签证书照样能连）。见 Lotus-Agent-Lab docs/REPORT_LAB_4_2_9.md §5。
   HY2_CLASH=$(cat <<EOF
 - name: "$NODE_NAME-Hy2"
   type: hysteria2
@@ -349,7 +351,6 @@ if [[ $ENABLE_HY2 == 1 ]]; then
   password: $HY2_PASSWORD
   sni: www.bing.com
   alpn: [h3]
-  skip-cert-verify: true
   fingerprint: $PIN_HEX
 EOF
 )
