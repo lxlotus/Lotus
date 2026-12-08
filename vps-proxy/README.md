@@ -5,7 +5,7 @@
 | 项目 | 做了什么 | 为什么 |
 |---|---|---|
 | 代理 | sing-box + **VLESS + Reality**，TCP 443 | 流量看起来像在访问正常的 HTTPS 网站，抗封锁好，密钥认证 |
-| 加速 | 开启 BBR | 跨太平洋长距离传输更快、更稳 |
+| 加速 | 开启 BBR 并检查是否生效；可选 Hysteria2 | 跨太平洋长距离传输更快、更稳 |
 | 防火墙 | ufw 只放行 SSH 和 443 | 不暴露多余端口 |
 | SSH | 关闭密码登录，只允许密钥（前提是已配置 SSH Key） | 杜绝密码爆破 |
 | 防爆破 | fail2ban | 自动封禁暴力尝试 SSH 的 IP |
@@ -94,15 +94,21 @@ NODE_NAME=Vultr-LA bash install.sh
 | `systemctl status sing-box` | 查看代理运行状态 |
 | `apt update && apt upgrade -y` | 手动升级（包括 sing-box） |
 
-## 可选：Hysteria2 备用协议
+## 提速：Hysteria2（推荐晚高峰开启）
 
-默认只开 Reality（越少越安全）。如果以后遇到 TCP 被干扰、速度很差，可以额外开启 UDP 协议 Hysteria2：
+Reality 走 TCP，跨太平洋线路晚高峰一丢包就慢。Hysteria2 走 UDP，丢包多时通常快很多。两个可以同时开，都在同一台机器上：
 
 ```bash
-ENABLE_HY2=1 bash install.sh
+# 已部署的机器：下载新脚本并开启（密钥不变，Reality 节点不受影响）
+ssh root@你的服务器IP 'curl -fsSL https://raw.githubusercontent.com/lxlotus/Lotus/claude/default-environment-capabilities-s8omfr/vps-proxy/install.sh -o /root/install.sh && ENABLE_HY2=1 bash /root/install.sh'
+# 取回新的 FlClash 配置（多了 Hy2 节点）
+scp root@你的服务器IP:/root/flclash.yaml ~/storage/downloads/
 ```
 
-注意：中国移动对 UDP 有时会限速，Hysteria2 不一定更快，作为备用即可。
+- 开关会记在服务器上，以后直接 `bash install.sh` 重跑也保持开启；关掉用 `ENABLE_HY2=0 bash install.sh`
+- FlClash 的 PROXY 组里 Hy2 排第一。哪天 Hy2 连不上或变慢（运营商限 UDP，移动偶尔会），手动切回 Reality
+- 防火墙只放行 UDP 8443（`HY2_PORT` 可改）；关掉 Hy2 时会自动收回
+- 脚本会检查 BBR 是否真的生效，没生效会提示
 
 ## IP 被墙了
 
