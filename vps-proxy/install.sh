@@ -222,6 +222,43 @@ cat > "$CONF_DIR/config.json" <<EOF
 }
 EOF
 
+# Lotus Agent Lab 部署的机器有一条隧道状态路由（lotus-status.internal → 本机状态端口），重写配置后要补回去，
+# 否则 Lab 读不到服务器状态。按 sing-box 版本先试 route-options 写法，不通过再用旧写法。
+restore_lab_route() {
+  local unit=/etc/systemd/system/lotus-status.service port style
+  [[ -f $unit ]] || return 0
+  port=$(sed -nE 's#^ExecStart=/usr/local/bin/lotus-status ([0-9]+)$#\1#p' "$unit" | head -1)
+  [[ $port =~ ^[0-9]+$ ]] || { warn "找不到 Lab 状态端口，未恢复隧道状态路由"; return 0; }
+  cp -p "$CONF_DIR/config.json" "$CONF_DIR/config.json.before-route"
+  for style in action legacy; do
+    cp -p "$CONF_DIR/config.json.before-route" "$CONF_DIR/config.json"
+    STYLE=$style PORT=$port python3 -I - "$CONF_DIR/config.json" <<'PYEOF'
+import json, os, sys
+path = sys.argv[1]
+with open(path) as f: c = json.load(f)
+port = int(os.environ['PORT']); rules = c.setdefault('route', {}).setdefault('rules', [])
+rules[:] = [r for r in rules if r.get('domain') != ['lotus-status.internal']]
+if os.environ['STYLE'] == 'action':
+    rules.insert(0, {'domain': ['lotus-status.internal'], 'action': 'route-options',
+                     'override_address': '127.0.0.1', 'override_port': port})
+else:
+    c['outbounds'] = [o for o in c.get('outbounds', []) if o.get('tag') != 'lotus-status']
+    c['outbounds'].append({'type': 'direct', 'tag': 'lotus-status', 'override_address': '127.0.0.1', 'override_port': port})
+    rules.insert(0, {'domain': ['lotus-status.internal'], 'outbound': 'lotus-status'})
+with open(path, 'w') as f: json.dump(c, f, indent=2)
+PYEOF
+    if sing-box check -c "$CONF_DIR/config.json" >/dev/null 2>&1; then
+      rm -f "$CONF_DIR/config.json.before-route"
+      log "已保留 Lab 隧道状态路由（$style，端口 $port）"
+      return 0
+    fi
+  done
+  cp -p "$CONF_DIR/config.json.before-route" "$CONF_DIR/config.json"
+  rm -f "$CONF_DIR/config.json.before-route"
+  warn "Lab 隧道状态路由没能通过校验，已跳过（代理本身不受影响）"
+}
+restore_lab_route
+
 sing-box check -c "$CONF_DIR/config.json" || die "配置校验失败"
 
 # 配置文件里有私钥：只让 root 和 sing-box 服务用户能读
