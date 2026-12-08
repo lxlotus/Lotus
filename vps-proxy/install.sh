@@ -8,7 +8,8 @@
 #
 # 可选环境变量：
 #   REALITY_SNI=www.example.com   指定 Reality 伪装站点（默认自动挑选）
-#   ENABLE_HY2=1                  额外开启 Hysteria2（UDP，备用协议）
+#   ENABLE_HY2=1                  额外开启 Hysteria2（UDP，晚高峰丢包时通常更快；会记住，之后重跑不用再加）
+#   ENABLE_HY2=0                  关掉已开启的 Hysteria2
 #   HY2_PORT=8443                 Hysteria2 端口
 #   NODE_NAME=Vultr-LA            客户端里显示的节点名
 
@@ -56,6 +57,10 @@ show_links() {
   return 0
 }
 
+# 先记下命令行传入的 Hy2 设置，避免被 params.env 里的旧值覆盖
+CLI_ENABLE_HY2=${ENABLE_HY2:-}
+CLI_HY2_PORT=${HY2_PORT:-}
+
 [[ $EUID -eq 0 ]] || die "请用 root 运行"
 [[ ${1:-} == --show ]] && { show_links; exit 0; }
 [[ ${1:-} == --reset ]] && rm -f "$STATE"
@@ -80,6 +85,12 @@ net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
 EOF
 sysctl --system >/dev/null
+CC=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)
+if [[ $CC == bbr ]]; then
+  log "BBR 已生效"
+else
+  warn "BBR 没有生效（当前：${CC:-未知}），内核可能不支持；代理仍可用，只是跨洋速度会差一些"
+fi
 
 # ---------- 3. 安装 sing-box（官方 apt 源） ----------
 if ! command -v sing-box >/dev/null; then
@@ -138,8 +149,24 @@ HY2_PASSWORD=$HY2_PASSWORD
 EOF
   umask 022
 fi
-ENABLE_HY2=${ENABLE_HY2:-0}
-HY2_PORT=${HY2_PORT:-8443}
+# Hysteria2 开关和端口记在 params.env 里：命令行给了就用命令行的，没给就沿用上次的
+SAVED_HY2=${SAVED_ENABLE_HY2:-0}
+SAVED_PORT=${SAVED_HY2_PORT:-8443}
+ENABLE_HY2=${CLI_ENABLE_HY2:-$SAVED_HY2}
+HY2_PORT=${CLI_HY2_PORT:-$SAVED_PORT}
+[[ $ENABLE_HY2 == 1 ]] || ENABLE_HY2=0
+[[ $HY2_PORT =~ ^[0-9]+$ ]] && ((HY2_PORT > 0 && HY2_PORT < 65536 && HY2_PORT != VLESS_PORT)) \
+  || die "HY2_PORT 无效：$HY2_PORT"
+# 旧版本生成的 params.env 可能没有 Hy2 密码
+if [[ -z ${HY2_PASSWORD:-} ]]; then
+  HY2_PASSWORD=$(sing-box generate rand 16 --hex)
+fi
+# 把开关写回 params.env（只改这三行，其余密钥原样保留）
+sed -i '/^HY2_PASSWORD=/d; /^SAVED_ENABLE_HY2=/d; /^SAVED_HY2_PORT=/d' "$STATE"
+umask 077
+printf 'HY2_PASSWORD=%s\nSAVED_ENABLE_HY2=%s\nSAVED_HY2_PORT=%s\n' "$HY2_PASSWORD" "$ENABLE_HY2" "$HY2_PORT" >> "$STATE"
+umask 022
+[[ $ENABLE_HY2 == 1 ]] && log "Hysteria2 已开启：UDP $HY2_PORT" || log "Hysteria2 未开启（需要时：ENABLE_HY2=1 bash install.sh）"
 log "Reality 伪装站点：$SNI"
 
 # ---------- 5. 写配置并启动 ----------
@@ -223,7 +250,14 @@ SSH_PORT=${SSH_PORT:-22}
 log "配置防火墙（放行 SSH $SSH_PORT/tcp、代理 $VLESS_PORT/tcp）"
 ufw allow "$SSH_PORT/tcp" >/dev/null
 ufw allow "$VLESS_PORT/tcp" >/dev/null
-[[ $ENABLE_HY2 == 1 ]] && ufw allow "$HY2_PORT/udp" >/dev/null
+# 先删掉以前放行过的 Hy2 端口（关掉或换端口时不留口子），再按当前设置放行
+while read -r n; do
+  ufw --force delete "$n" >/dev/null 2>&1 || true
+done < <(ufw status numbered 2>/dev/null | { grep '# lotus-hy2' || true; } | sed -E 's/^\[ *([0-9]+)\].*/\1/' | sort -rn)
+if [[ $ENABLE_HY2 == 1 ]]; then
+  log "放行 Hysteria2 $HY2_PORT/udp"
+  ufw allow "$HY2_PORT/udp" comment lotus-hy2 >/dev/null
+fi
 ufw --force enable >/dev/null
 
 # ---------- 7. SSH 加固（必须已有密钥，避免把自己锁在外面） ----------
@@ -265,6 +299,26 @@ SERVER_IP=$(curl -4 -fsS --max-time 8 https://api.ipify.org 2>/dev/null \
 [[ -n $SERVER_IP ]] || die "获取服务器公网 IP 失败"
 NODE_NAME=${NODE_NAME:-Vultr-$(hostname -s)}
 
+HY2_CLASH=""
+HY2_GROUP=""
+if [[ $ENABLE_HY2 == 1 ]]; then
+  PIN=$(openssl x509 -noout -fingerprint -sha256 -in "$CONF_DIR/hy2.crt" | cut -d= -f2)
+  PIN_HEX=$(tr -d ':' <<<"$PIN" | tr 'A-F' 'a-f')
+  HY2_CLASH=$(cat <<EOF
+- name: "$NODE_NAME-Hy2"
+  type: hysteria2
+  server: $SERVER_IP
+  port: $HY2_PORT
+  password: $HY2_PASSWORD
+  sni: www.bing.com
+  alpn: [h3]
+  skip-cert-verify: true
+  fingerprint: $PIN_HEX
+EOF
+)
+  HY2_GROUP="      - \"$NODE_NAME-Hy2\""
+fi
+
 VLESS_LINK="vless://$UUID@$SERVER_IP:$VLESS_PORT?encryption=none&flow=xtls-rprx-vision&security=reality&sni=$SNI&fp=chrome&pbk=$PUBLIC_KEY&sid=$SHORT_ID&type=tcp#$(urlencode "$NODE_NAME-Reality")"
 
 umask 077
@@ -275,13 +329,13 @@ umask 077
   echo "## 主力：VLESS + Reality（复制整行导入 v2rayNG / NekoBox / Shadowrocket 等）"
   echo "$VLESS_LINK"
   if [[ $ENABLE_HY2 == 1 ]]; then
-    PIN=$(openssl x509 -noout -fingerprint -sha256 -in "$CONF_DIR/hy2.crt" | cut -d= -f2)
     echo
-    echo "## 备用：Hysteria2（UDP；自签证书，已附证书指纹）"
+    echo "## 提速：Hysteria2（UDP；自签证书，已附证书指纹）"
     echo "hysteria2://$HY2_PASSWORD@$SERVER_IP:$HY2_PORT?sni=www.bing.com&insecure=1&pinSHA256=$PIN#$NODE_NAME-Hy2"
   fi
   echo
   echo "## Clash Meta / mihomo（FlClash、Clash Verge 等）proxies 条目"
+  [[ $ENABLE_HY2 == 1 ]] && printf '%s\n' "$HY2_CLASH"
   cat <<EOF
 - name: "$NODE_NAME-Reality"
   type: vless
@@ -320,6 +374,7 @@ dns:
     - https://doh.pub/dns-query
 
 proxies:
+$(sed 's/^/  /' <<<"$HY2_CLASH")
   - name: "$NODE_NAME-Reality"
     type: vless
     server: $SERVER_IP
@@ -339,6 +394,7 @@ proxy-groups:
   - name: PROXY
     type: select
     proxies:
+$HY2_GROUP
       - "$NODE_NAME-Reality"
       - DIRECT
 
