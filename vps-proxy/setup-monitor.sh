@@ -522,7 +522,7 @@ cat >"$tmpapp" <<'PYEOF'
   lotus-vps-app --collect   systemd timer, every 5 minutes, as lotusmon: one sample into /var/lib/lotus-monitor
   lotus-vps-app --print     (any user who can read the state) the snapshot, indented, for a human
   lotus-vps-app             SSH forced command of the App key. SSH_ORIGINAL_COMMAND may be "snapshot"
-                            (default) or "refresh"; anything else is refused. Prints one JSON line.
+                            (default), "refresh", "speed-v2-standard" or "speed-v2-quick". Speed streams JSON lines.
 
 The snapshot has the same shape (schema 1) as the Lab backend's /api/vps, so the App reads either.
 Rules: no client-supplied paths or arguments, nothing under /etc/sing-box, only whitelisted numbers and
@@ -1097,6 +1097,109 @@ def emit(obj):
     sys.stdout.flush()
 
 
+def speed_test(quick):
+    """Only called from the paired app forced command. No caller-controlled endpoint."""
+    import http.client
+    if os.geteuid() == 0:
+        emit({"error": "unsupported"})
+        return 2
+    with open(os.path.join(STATE_DIR, "speed.lock"), "a+") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            emit({"error": "busy"})
+            return 75
+        lock.seek(0)
+        if time.time() - float(lock.read() or 0) < 60:
+            emit({"error": "cooldown"})
+            return 75
+        lock.seek(0)
+        lock.truncate()
+        lock.write(str(time.time()))
+        lock.flush()
+        clock = time.monotonic_ns
+        start = clock()
+        payload = os.urandom(32768)
+        headers = {"Cache-Control": "no-cache, no-store", "Accept-Encoding": "identity"}
+
+        def event(kind, **fields):
+            emit(dict(event=kind, ns=clock() - start, **fields))
+
+        def response(conn):
+            r = conn.getresponse()
+            if r.status != 200:
+                event("error", code=r.status)
+                raise ValueError()
+            if (r.getheader("Content-Encoding", "identity") != "identity" or
+                    int(r.getheader("Age", "0")) > 0 or
+                    r.getheader("CF-Cache-Status", "").upper() in ("HIT", "STALE", "REVALIDATED", "UPDATING")):
+                raise ValueError()
+            return r
+
+        def connect():
+            return http.client.HTTPSConnection("speed.cloudflare.com", timeout=4)
+
+        try:
+            for _ in range(4):
+                before = clock()
+                conn = connect()
+                try:
+                    conn.request("GET", "/__down?bytes=0", headers=headers)
+                    r = response(conn)
+                    event("ping", ms=(clock() - before) / 1e6, pop=r.getheader("CF-Ray", "")[-3:])
+                finally:
+                    conn.close()
+            for up in (False, True):
+                budget = ((8, 2) if quick else (300, 200))[up] * 1000000
+                seconds = ((10, 8) if quick else (27, 26))[up]
+                size = 250000 if up else 1000000
+                used = 0
+                last = clock()
+                deadline = last + seconds * 1000000000
+                event("upload" if up else "download")
+                for _ in range(48):
+                    if used >= budget or clock() >= deadline:
+                        break
+                    amount = min(size, budget - used)
+                    sent = 0
+                    before = clock()
+                    conn = connect()
+                    try:
+                        if up:
+                            conn.request("POST", "/__up", headers=dict(headers, **{
+                                "Content-Length": str(amount), "Content-Type": "application/octet-stream"}))
+                        else:
+                            conn.request("GET", "/__down?bytes=%d" % amount, headers=headers)
+                            r = response(conn)
+                        while sent < amount:
+                            n = min(len(payload), amount - sent)
+                            if up:
+                                conn.send(payload[:n])
+                            else:
+                                n = len(r.read(n))
+                                if not n:
+                                    raise ValueError()
+                            sent += n
+                            used += n
+                            if clock() - last >= 500000000:
+                                event("sample", used=used)
+                                last = clock()
+                        if up:
+                            response(conn)
+                    finally:
+                        conn.close()
+                    size = min(8000000 if up else 20000000,
+                               max(250000, int(amount * 1e9 / max(1, clock() - before))))
+                reason = "Budget reached" if used >= budget else (
+                    "Time target reached" if clock() >= deadline else "Request limit")
+                event("end", used=used, stop=reason)
+            event("done")
+            return 0
+        except (OSError, ValueError, http.client.HTTPException):
+            event("failed")
+            return 1
+
+
 def main(argv, clock=time.time):
     signal.alarm(80)
     args = argv[1:]
@@ -1117,6 +1220,8 @@ def main(argv, clock=time.time):
         emit({"schema": SCHEMA, "error": "unsupported"})
         return 2
     command = os.environ.get("SSH_ORIGINAL_COMMAND", "").strip()
+    if command in ("speed-v2-standard", "speed-v2-quick"):
+        return speed_test(command == "speed-v2-quick")
     if command not in ("", "snapshot", "refresh"):
         emit({"schema": SCHEMA, "error": "unsupported"})
         return 2
