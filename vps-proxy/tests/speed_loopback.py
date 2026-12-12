@@ -17,7 +17,7 @@ class Peer(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        size = int(self.path.split("=")[1])
+        size = 0 if self.path == "/backend/empty.php" else int(self.path.split("=")[1]) * 1048576
         self.send_response(200)
         self.send_header("Content-Length", str(size))
         self.end_headers()
@@ -47,12 +47,13 @@ with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Peer) as server, tempfile
     app.emit = events.append
 
     def connect(host, timeout):
-        assert host == "speed.cloudflare.com"
+        assert host == "la.speedtest.clouvider.net"
         return http.client.HTTPConnection(*server.server_address, timeout=timeout)
 
     with patch.object(http.client, "HTTPSConnection", connect), patch.object(app.os, "geteuid", return_value=1001):
         assert app.speed_test(False) == 0
     server.shutdown()
+    counts[1] -= next(e["used"] for e in events if e["event"] == "probe")
     assert counts == [e["used"] for e in events if e["event"] == "end"]
     for e in events:
         print(json.dumps(e))

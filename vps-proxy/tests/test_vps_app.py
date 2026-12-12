@@ -203,7 +203,7 @@ class CollectorTest(unittest.TestCase):
     def test_speed_commands(self):
         import http.client
         for name, quick in (("quick", True), ("standard", False)):
-            with mock.patch.dict(os.environ, SSH_ORIGINAL_COMMAND="speed-v2-" + name), mock.patch.object(app, "speed_test", return_value=0) as run:
+            with mock.patch.dict(os.environ, SSH_ORIGINAL_COMMAND="speed-libre-" + name), mock.patch.object(app, "speed_test", return_value=0) as run:
                 self.assertEqual(app.main(["lotus-vps-app"]), 0)
                 run.assert_called_once_with(quick)
         events = []
@@ -214,13 +214,13 @@ class CollectorTest(unittest.TestCase):
             response.getheader.side_effect = lambda key, default: default
             response.read.side_effect = bytes
             self.assertEqual(app.speed_test(True), 0)
-            self.assertEqual([e["used"] for e in events if e["event"] == "end"], [8000000, 2000000])
-            self.assertEqual(sum(len(call.args[0]) for call in conn.send.call_args_list), 2000000)
+            self.assertEqual([e["used"] for e in events if e["event"] == "end"], [7 * 1048576, 2000000 - 32768])
+            self.assertEqual(sum(len(call.args[0]) for call in conn.send.call_args_list), 2000000 - 32768)
             self.assertEqual(app.speed_test(True), 75)
 
     def test_forced_command_vocabulary(self):
         self.collect()
-        for command, ok in (("", True), ("snapshot", True), ("cat /etc/passwd", False), ("refresh;id", False), ("speed-v2-quick extra", False)):
+        for command, ok in (("", True), ("snapshot", True), ("cat /etc/passwd", False), ("refresh;id", False), ("speed-libre-quick extra", False)):
             out = io.StringIO()
             with mock.patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": command}), mock.patch.object(sys, "stdout", out):
                 rc = app.main(["lotus-vps-app"], self.clock)
