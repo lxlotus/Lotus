@@ -108,7 +108,9 @@ scp root@你的服务器IP:/root/flclash.yaml ~/storage/downloads/
 - 开关会记在服务器上，以后直接 `bash install.sh` 重跑也保持开启；关掉用 `ENABLE_HY2=0 bash install.sh`
 - FlClash 的 PROXY 组里 Hy2 排第一。哪天 Hy2 连不上或变慢（运营商限 UDP，移动偶尔会），手动切回 Reality
 - 防火墙只放行 UDP 8443（`HY2_PORT` 可改）；关掉 Hy2 时会自动收回
-- 脚本会检查 BBR 是否真的生效，没生效会提示
+- 启用 Hy2 时，脚本会用一小段不含凭据的配置检查本机 sing-box 是否支持 QUIC 接收窗口。支持时每条流为 16 MiB，每条连接共用 32 MiB。旧版或探测超时会沿用原配置，完整配置仍要通过 `sing-box check`。
+- 较大的窗口可以减少高延迟链路上持续上传时的等待，繁忙时可能多用内存。客户端配置和带宽协商保持不变。下载速度和公网延迟取决于实际线路。
+- 脚本单独检查系统 TCP BBR 的状态。Hy2 使用 QUIC，有自己的拥塞控制。
 
 ## IP 被墙了
 

@@ -176,13 +176,21 @@ if [[ $ENABLE_HY2 == 1 ]]; then
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
       -subj "/CN=www.bing.com" -keyout "$CONF_DIR/hy2.key" -out "$CONF_DIR/hy2.crt" 2>/dev/null
   fi
+  # 减少高延迟链路上上传等待窗口更新的时间，每条流 16 MiB，每条连接共用 32 MiB。
+  # 用无凭据的片段探测字段支持。旧版沿用默认值，完整配置仍须通过 check。
+  HY2_WINDOWS=',
+      "stream_receive_window": 16777216,
+      "connection_receive_window": 33554432'
+  timeout 5 sing-box format -c stdin >/dev/null 2>&1 <<EOF || HY2_WINDOWS=""
+{"inbounds":[{"type":"hysteria2"$HY2_WINDOWS}]}
+EOF
   HY2_INBOUND=$(cat <<EOF
 ,
     {
       "type": "hysteria2",
       "tag": "hy2-in",
       "listen": "::",
-      "listen_port": $HY2_PORT,
+      "listen_port": $HY2_PORT$HY2_WINDOWS,
       "users": [{ "password": "$HY2_PASSWORD" }],
       "tls": {
         "enabled": true,
